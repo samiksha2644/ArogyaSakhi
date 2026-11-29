@@ -8,10 +8,15 @@ Run:
     streamlit run app.py
 """
 
+import json
 import os
+import pickle
 import sys
 
+import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
+import shap
 import streamlit as st
 import torch
 from PIL import Image
@@ -68,7 +73,15 @@ with col1:
 # Prediction
 # ---------------------------------------------------------------------------
 CKPT = "outputs/checkpoints/multimodal_fold0.pt"
-N_FEATURES = len(TABULAR_FEATURE_NAMES)
+FEAT_PATH = "outputs/checkpoints/feature_names.json"
+PREP_PATH = "outputs/checkpoints/tabular_preprocessor_fold0.pkl"
+
+if os.path.exists(FEAT_PATH):
+    with open(FEAT_PATH, "r") as _f:
+        FEATURE_NAMES = json.load(_f)
+else:
+    FEATURE_NAMES = TABULAR_FEATURE_NAMES
+N_FEATURES = len(FEATURE_NAMES)
 
 if st.button("🔍 Predict PCOS Risk"):
     if not os.path.exists(CKPT):
@@ -82,10 +95,16 @@ if st.button("🔍 Predict PCOS Risk"):
         model.eval()
 
         # Tabular tensor
-        tab_np = np.array(
-            [clinical[f] for f in TABULAR_FEATURE_NAMES], dtype=np.float32
+        tab_raw = np.array(
+            [[clinical.get(f, 0.0) for f in FEATURE_NAMES]], dtype=np.float32
         )
-        tab_t = torch.from_numpy(tab_np).unsqueeze(0)
+        if os.path.exists(PREP_PATH):
+            with open(PREP_PATH, "rb") as _pf:
+                prep = pickle.load(_pf)
+            tab_np = prep.transform(pd.DataFrame(tab_raw, columns=FEATURE_NAMES))
+        else:
+            tab_np = tab_raw
+        tab_t = torch.from_numpy(tab_np)
 
         # Image tensor
         if pil_img is not None:
@@ -110,8 +129,6 @@ if st.button("🔍 Predict PCOS Risk"):
             )
 
             if pil_img is not None:
-                import matplotlib.pyplot as plt
-
                 target_layer = model.image_encoder.backbone.features[-1]
                 gc = GradCAM(model, target_layer)
                 heatmap = gc.generate(img_t, tab_t)
@@ -126,4 +143,28 @@ if st.button("🔍 Predict PCOS Risk"):
                 st.info(
                     "No ultrasound uploaded — prediction uses clinical features only."
                 )
+
+            # Live SHAP feature contribution plot
+            st.subheader("SHAP Clinical Feature Contributions")
+
+            def _shap_predict(x_np: np.ndarray) -> np.ndarray:
+                with torch.no_grad():
+                    x_t = torch.tensor(x_np, dtype=torch.float32, device=device)
+                    img_batch = img_t.expand(x_t.size(0), -1, -1, -1)
+                    logits = model(img_batch, x_t, mask_image=mask)
+                    return torch.sigmoid(logits).cpu().numpy()
+
+            bg = np.zeros((1, N_FEATURES), dtype=np.float32)
+            explainer = shap.KernelExplainer(_shap_predict, bg)
+            shap_vals = explainer.shap_values(tab_np, nsamples=60, silent=True)
+            sv = np.asarray(shap_vals).reshape(-1)
+            top_idx = np.argsort(np.abs(sv))[-10:]
+            fig_shap, ax_shap = plt.subplots(figsize=(6, 4))
+            colors = ["#d62728" if v > 0 else "#1f77b4" for v in sv[top_idx]]
+            ax_shap.barh([FEATURE_NAMES[i] for i in top_idx], sv[top_idx], color=colors)
+            ax_shap.axvline(0, color="black", linewidth=0.8)
+            ax_shap.set_xlabel("SHAP Value (Impact on PCOS Risk)")
+            ax_shap.set_title("Top 10 Clinical Feature Contributions")
+            fig_shap.tight_layout()
+            st.pyplot(fig_shap)
 

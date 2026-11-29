@@ -8,6 +8,7 @@ the ``--synthetic-dry-run`` flag.
 
 import argparse
 import copy
+import json
 import os
 import pickle
 import sys
@@ -25,9 +26,12 @@ from torch.utils.data import DataLoader
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dataset import (
     PCOSMultimodalDataset,
+    TabularPreprocessor,
+    class_stratified_pairing,
     generate_synthetic_data,
     get_stratified_folds,
-    load_real_data,
+    load_and_preprocess_images,
+    load_raw_real_data,
     set_seed,
 )
 from models import MultimodalPCOSNet
@@ -152,8 +156,9 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Run with synthetic data for end-to-end pipeline verification",
     )
-    p.add_argument("--csv-path", type=str, default="data/pcos_data.csv")
-    p.add_argument("--image-dir", type=str, default="data/images")
+    p.add_argument("--data-dir", type=str, default="data")
+    p.add_argument("--csv-path", type=str, default=None)
+    p.add_argument("--image-dir", type=str, default=None)
     p.add_argument("--output-dir", type=str, default="outputs")
     p.add_argument(
         "--backbone",
@@ -191,20 +196,31 @@ def main() -> None:  # noqa: C901 – deliberately monolithic for readability
             f"✓ Synthetic data: {images.shape[0]} samples, "
             f"{tabular.shape[1]} features, images {list(images.shape[1:])}"
         )
-    else:
-        images, tabular, labels, feature_names = load_real_data(
-            args.csv_path, args.image_dir
+        n_features = tabular.shape[1]
+        folds = get_stratified_folds(
+            labels.numpy().astype(int), n_splits=args.folds, seed=args.seed
         )
-        print(f"✓ Loaded real data: {images.shape[0]} samples")
+        img_folds = None
+    else:
+        df_feat, raw_labels, img_paths, img_labels, feature_names = load_raw_real_data(
+            data_dir=args.data_dir,
+            csv_path=args.csv_path,
+            image_dir=args.image_dir,
+        )
+        print(
+            f"✓ Loaded raw real data: {len(raw_labels)} tabular records, "
+            f"{len(feature_names)} features, {len(img_paths)} unique ultrasound images"
+        )
+        n_features = len(feature_names)
+        folds = get_stratified_folds(raw_labels, n_splits=args.folds, seed=args.seed)
+        img_folds = get_stratified_folds(img_labels, n_splits=args.folds, seed=args.seed)
 
     # Output directories
     for d in ("checkpoints", "baselines", "plots", "gradcam", "shap", "onnx"):
         os.makedirs(os.path.join(args.output_dir, d), exist_ok=True)
 
-    n_features = tabular.shape[1]
-    folds = get_stratified_folds(
-        labels.numpy().astype(int), n_splits=args.folds, seed=args.seed
-    )
+    with open(os.path.join(args.output_dir, "checkpoints", "feature_names.json"), "w") as f:
+        json.dump(feature_names, f, indent=2)
 
     # ── Results accumulators ─────────────────────────────────────────────
     model_names: List[str] = [
@@ -221,6 +237,8 @@ def main() -> None:  # noqa: C901 – deliberately monolithic for readability
     criterion = FocalLoss(alpha=0.25, gamma=2.0)
     last_mm_model: Optional[MultimodalPCOSNet] = None
     last_val_ds: Optional[PCOSMultimodalDataset] = None
+    last_val_tab: Optional[torch.Tensor] = None
+    last_val_lbls: Optional[torch.Tensor] = None
 
     # ── K-Fold Training ──────────────────────────────────────────────────
     for fold_idx, (train_idx, val_idx) in enumerate(folds):
@@ -229,12 +247,50 @@ def main() -> None:  # noqa: C901 – deliberately monolithic for readability
               f"(train={len(train_idx)}, val={len(val_idx)})")
         print(f"{'=' * 60}")
 
-        train_ds = PCOSMultimodalDataset(
-            images[train_idx], tabular[train_idx], labels[train_idx]
-        )
-        val_ds = PCOSMultimodalDataset(
-            images[val_idx], tabular[val_idx], labels[val_idx]
-        )
+        if args.synthetic_dry_run:
+            tr_img, tr_tab, tr_lbl = images[train_idx], tabular[train_idx], labels[train_idx]
+            va_img, va_tab, va_lbl = images[val_idx], tabular[val_idx], labels[val_idx]
+        else:
+            # Zero-leakage per-fold tabular scaling
+            prep = TabularPreprocessor()
+            tr_tab_np = prep.fit_transform(df_feat.iloc[train_idx])
+            va_tab_np = prep.transform(df_feat.iloc[val_idx])
+            with open(
+                os.path.join(
+                    args.output_dir,
+                    "checkpoints",
+                    f"tabular_preprocessor_fold{fold_idx}.pkl",
+                ),
+                "wb",
+            ) as f:
+                pickle.dump(prep, f)
+
+            # Zero-leakage per-fold class-stratified ultrasound pairing
+            assert img_folds is not None
+            img_tr_idx, img_va_idx = img_folds[fold_idx]
+            tr_img_paths_pool = [img_paths[i] for i in img_tr_idx]
+            va_img_paths_pool = [img_paths[i] for i in img_va_idx]
+            tr_paired, tr_lbl_np = class_stratified_pairing(
+                raw_labels[train_idx],
+                tr_img_paths_pool,
+                img_labels[img_tr_idx],
+                seed=args.seed + fold_idx,
+            )
+            va_paired, va_lbl_np = class_stratified_pairing(
+                raw_labels[val_idx],
+                va_img_paths_pool,
+                img_labels[img_va_idx],
+                seed=args.seed + 100 + fold_idx,
+            )
+            tr_img = load_and_preprocess_images(tr_paired)
+            va_img = load_and_preprocess_images(va_paired)
+            tr_tab = torch.from_numpy(tr_tab_np)
+            va_tab = torch.from_numpy(va_tab_np)
+            tr_lbl = torch.from_numpy(tr_lbl_np.astype(np.float32))
+            va_lbl = torch.from_numpy(va_lbl_np.astype(np.float32))
+
+        train_ds = PCOSMultimodalDataset(tr_img, tr_tab, tr_lbl)
+        val_ds = PCOSMultimodalDataset(va_img, va_tab, va_lbl)
         train_loader = DataLoader(
             train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False
         )
@@ -316,10 +372,10 @@ def main() -> None:  # noqa: C901 – deliberately monolithic for readability
 
         # ── Tabular baselines ────────────────────────────────────────────
         print("\n  [Tabular Baselines]")
-        X_tr = tabular[train_idx].numpy()
-        y_tr = labels[train_idx].numpy().astype(int)
-        X_val = tabular[val_idx].numpy()
-        y_val = labels[val_idx].numpy().astype(int)
+        X_tr = tr_tab.numpy()
+        y_tr = tr_lbl.numpy().astype(int)
+        X_val = va_tab.numpy()
+        y_val = va_lbl.numpy().astype(int)
 
         xgb = train_xgboost(X_tr, y_tr, X_val, y_val, args.seed)
         p_xgb = xgb.predict_proba(X_val)[:, 1]
@@ -347,6 +403,8 @@ def main() -> None:  # noqa: C901 – deliberately monolithic for readability
 
         last_mm_model = mm
         last_val_ds = val_ds
+        last_val_tab = va_tab
+        last_val_lbls = va_lbl
 
     # ── Evaluation Report ────────────────────────────────────────────────
     print(f"\n{'=' * 60}")
@@ -362,19 +420,24 @@ def main() -> None:  # noqa: C901 – deliberately monolithic for readability
     try:
         from explainability import generate_gradcam_heatmaps, generate_shap_explanations
 
-        assert last_mm_model is not None and last_val_ds is not None
+        assert (
+            last_mm_model is not None
+            and last_val_ds is not None
+            and last_val_tab is not None
+            and last_val_lbls is not None
+        )
         generate_gradcam_heatmaps(
             last_mm_model, last_val_ds, device, args.output_dir, n_samples=4
         )
         generate_shap_explanations(
             last_mm_model,
-            tabular,
-            labels,
+            last_val_tab,
+            last_val_lbls,
             feature_names,
             device,
             args.output_dir,
-            n_background=10,
-            n_explain=5,
+            n_background=min(10, len(last_val_tab)),
+            n_explain=min(5, len(last_val_tab)),
         )
     except Exception as e:
         print(f"  ⚠ Explainability error (non-fatal): {e}")

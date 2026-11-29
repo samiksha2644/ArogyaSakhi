@@ -5,8 +5,9 @@ Data loading, CLAHE ultrasound preprocessing, tabular cleaning,
 class-aligned synthetic pairing, and synthetic data generation.
 """
 
+import hashlib
 import os
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
@@ -189,15 +190,23 @@ def class_stratified_pairing(
 
     pos_imgs = [p for p, l in zip(image_paths, image_labels) if l == 1]
     neg_imgs = [p for p, l in zip(image_paths, image_labels) if l == 0]
+    if not pos_imgs or not neg_imgs:
+        raise ValueError(
+            f"Need both positive and negative images for pairing "
+            f"(got pos={len(pos_imgs)}, neg={len(neg_imgs)})."
+        )
     rng.shuffle(pos_imgs)
     rng.shuffle(neg_imgs)
 
     paired: List[str] = []
+    pos_idx, neg_idx = 0, 0
     for lab in tabular_labels:
         if lab == 1:
-            paired.append(pos_imgs[len(paired) % len(pos_imgs)])
+            paired.append(pos_imgs[pos_idx % len(pos_imgs)])
+            pos_idx += 1
         else:
-            paired.append(neg_imgs[len(paired) % len(neg_imgs)])
+            paired.append(neg_imgs[neg_idx % len(neg_imgs)])
+            neg_idx += 1
     return paired, tabular_labels.copy()
 
 
@@ -215,53 +224,173 @@ def get_stratified_folds(
 
 
 # ---------------------------------------------------------------------------
-# Real data loader
+# Real data discovery, deduplication, and zero-leakage loading
 # ---------------------------------------------------------------------------
-def load_real_data(
-    csv_path: str,
-    image_dir: str,
-    target_col: str = "PCOS (Y/N)",
+def discover_tabular_file(data_dir: str = "data") -> str:
+    """Locate the tabular ``.xlsx`` or ``.csv`` file inside *data_dir*."""
+    if not os.path.isdir(data_dir):
+        raise FileNotFoundError(f"Data directory not found: {data_dir}")
+    candidates = sorted(
+        os.path.join(data_dir, f)
+        for f in os.listdir(data_dir)
+        if f.lower().endswith((".xlsx", ".csv")) and not f.startswith("~$")
+    )
+    if not candidates:
+        raise FileNotFoundError(
+            f"No .xlsx or .csv tabular file found in '{data_dir}'."
+        )
+    return candidates[0]
+
+
+def _file_md5(path: str, chunk_size: int = 65536) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(chunk_size), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_ultrasound_paths(image_dir: str) -> Tuple[List[str], np.ndarray]:
+    """Recursively scan *image_dir* (e.g. ``data/ultrasound/train`` and
+    ``test``) for ``infected`` (1) and ``notinfected`` / ``uninfected`` (0)
+    images, deduplicating identical file hashes to prevent split leakage.
+    """
+    if not os.path.isdir(image_dir):
+        raise FileNotFoundError(f"Ultrasound directory not found: {image_dir}")
+
+    seen_hashes: Set[str] = set()
+    paths: List[str] = []
+    labels: List[int] = []
+    duplicates = 0
+
+    for root, _, files in os.walk(image_dir):
+        folder = os.path.basename(root).strip().lower()
+        if folder == "infected":
+            lbl = 1
+        elif folder in ("notinfected", "uninfected", "not_infected"):
+            lbl = 0
+        else:
+            continue
+
+        for fname in sorted(files):
+            if not fname.lower().endswith((".png", ".jpg", ".jpeg", ".bmp")):
+                continue
+            fpath = os.path.join(root, fname)
+            digest = _file_md5(fpath)
+            if digest in seen_hashes:
+                duplicates += 1
+                continue
+            seen_hashes.add(digest)
+            paths.append(fpath)
+            labels.append(lbl)
+
+    if not paths:
+        raise FileNotFoundError(
+            f"No ultrasound images found under '{image_dir}' in "
+            f"'infected/' or 'notinfected/'/'uninfected/' subdirectories."
+        )
+    if duplicates > 0:
+        print(f"  Deduplicated {duplicates} identical ultrasound image(s).")
+    return paths, np.array(labels, dtype=np.int64)
+
+
+def load_and_preprocess_images(
+    paths: List[str],
     img_size: int = 224,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[str]]:
-    """Load Kaggle PCOS tabular CSV + ultrasound image directories."""
-    df = pd.read_csv(csv_path)
-    labels_arr = df[target_col].values.astype(np.float32)
-    feat_cols = [
-        c
-        for c in df.columns
-        if c not in (target_col, "Sl. No", "Patient File No.")
-    ]
-    df_feat = df[feat_cols].apply(pd.to_numeric, errors="coerce")
-    tabular_np = TabularPreprocessor().fit_transform(df_feat)
-
-    infected = sorted(
-        os.path.join(image_dir, "infected", f)
-        for f in os.listdir(os.path.join(image_dir, "infected"))
-        if f.lower().endswith((".png", ".jpg", ".jpeg"))
-    )
-    notinfected = sorted(
-        os.path.join(image_dir, "notinfected", f)
-        for f in os.listdir(os.path.join(image_dir, "notinfected"))
-        if f.lower().endswith((".png", ".jpg", ".jpeg"))
-    )
-    img_paths = infected + notinfected
-    img_labels = np.array([1] * len(infected) + [0] * len(notinfected))
-
-    paired_paths, final_labels = class_stratified_pairing(
-        labels_arr.astype(int), img_paths, img_labels
-    )
-
-    processed = []
-    for p in paired_paths:
+) -> torch.Tensor:
+    """Read, CLAHE-enhance, denoise, resize, and stack images into ``[N, 3, H, W]``."""
+    processed: List[np.ndarray] = []
+    for p in paths:
         img = cv2.imread(p)
         if img is None:
             img = np.zeros((img_size, img_size, 3), dtype=np.uint8)
         img = preprocess_ultrasound(img, (img_size, img_size))
         img = img.astype(np.float32) / 255.0
         processed.append(np.transpose(img, (2, 0, 1)))
+    return torch.from_numpy(np.stack(processed))
 
+
+def _read_tabular_dataframe(tabular_path: str) -> pd.DataFrame:
+    """Read Kaggle PCOS ``.xlsx`` (preferring ``Full_new`` sheet) or ``.csv``."""
+    if tabular_path.lower().endswith(".xlsx"):
+        xl = pd.ExcelFile(tabular_path)
+        sheet = "Full_new" if "Full_new" in xl.sheet_names else xl.sheet_names[0]
+        df = pd.read_excel(xl, sheet_name=sheet)
+    else:
+        df = pd.read_csv(tabular_path)
+    df.columns = [str(c).strip() for c in df.columns]
+    # Drop trailing empty 'Unnamed: ...' columns common in Kaggle PCOS exports
+    df = df.loc[:, ~df.columns.str.startswith("Unnamed")]
+    return df
+
+
+def load_raw_real_data(
+    data_dir: str = "data",
+    csv_path: Optional[str] = None,
+    image_dir: Optional[str] = None,
+    target_col: str = "PCOS (Y/N)",
+) -> Tuple[pd.DataFrame, np.ndarray, List[str], np.ndarray, List[str]]:
+    """Load raw tabular DataFrame + deduplicated ultrasound paths without
+    fitting scalers or pairing across splits (zero data leakage).
+    """
+    tab_path = (
+        csv_path
+        if csv_path and os.path.exists(csv_path)
+        else discover_tabular_file(data_dir)
+    )
+    df = _read_tabular_dataframe(tab_path)
+    if target_col not in df.columns:
+        raise KeyError(
+            f"Target column '{target_col}' not found in {tab_path}. "
+            f"Available: {list(df.columns)}"
+        )
+
+    df = df.dropna(subset=[target_col]).reset_index(drop=True)
+    labels_arr = df[target_col].values.astype(np.int64)
+    feat_cols = [
+        c
+        for c in df.columns
+        if c not in (target_col, "Sl. No", "Patient File No.")
+    ]
+    df_feat = df[feat_cols].apply(pd.to_numeric, errors="coerce")
+
+    if image_dir and os.path.isdir(image_dir):
+        img_root = image_dir
+    else:
+        img_root = ""
+        for candidate in ("ultrasound", "utlrasound", "images"):
+            cand_path = os.path.join(data_dir, candidate)
+            if os.path.isdir(cand_path):
+                img_root = cand_path
+                break
+        if not img_root:
+            img_root = os.path.join(data_dir, "ultrasound")
+
+    img_paths, img_labels = load_ultrasound_paths(img_root)
+    return df_feat, labels_arr, img_paths, img_labels, feat_cols
+
+
+def load_real_data(
+    csv_path: Optional[str] = None,
+    image_dir: Optional[str] = None,
+    target_col: str = "PCOS (Y/N)",
+    img_size: int = 224,
+    data_dir: str = "data",
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[str]]:
+    """Convenience wrapper that loads, scales, and pairs real data."""
+    df_feat, labels_arr, img_paths, img_labels, feat_cols = load_raw_real_data(
+        data_dir=data_dir,
+        csv_path=csv_path,
+        image_dir=image_dir,
+        target_col=target_col,
+    )
+    tabular_np = TabularPreprocessor().fit_transform(df_feat)
+    paired_paths, final_labels = class_stratified_pairing(
+        labels_arr, img_paths, img_labels
+    )
+    img_tensor = load_and_preprocess_images(paired_paths, img_size=img_size)
     return (
-        torch.from_numpy(np.stack(processed)),
+        img_tensor,
         torch.from_numpy(tabular_np),
         torch.from_numpy(final_labels.astype(np.float32)),
         feat_cols,
