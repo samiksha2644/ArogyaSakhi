@@ -187,7 +187,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.synthetic_dry_run:
-        from dataset import generate_synthetic_data, get_stratified_folds, set_seed
+        from dataset import (
+            PCOSMultimodalDataset,
+            generate_synthetic_data,
+            get_stratified_folds,
+            set_seed,
+        )
         from models import MultimodalPCOSNet
         from baselines import (
             ImageOnlyCNN, train_xgboost, train_random_forest,

@@ -247,7 +247,7 @@ def main() -> None:  # noqa: C901 – deliberately monolithic for readability
         mm = MultimodalPCOSNet(
             tabular_input_dim=n_features,
             backbone=args.backbone,
-            pretrained=True,
+            pretrained=not args.synthetic_dry_run,
         ).to(device)
         opt = torch.optim.AdamW(mm.parameters(), lr=args.lr, weight_decay=1e-4)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
@@ -285,7 +285,10 @@ def main() -> None:  # noqa: C901 – deliberately monolithic for readability
 
         # ── CNN-Only ─────────────────────────────────────────────────────
         print("\n  [CNN-Only Baseline]")
-        cnn = ImageOnlyCNN(backbone=args.backbone).to(device)
+        cnn = ImageOnlyCNN(
+            backbone=args.backbone,
+            pretrained=not args.synthetic_dry_run,
+        ).to(device)
         cnn_opt = torch.optim.AdamW(cnn.parameters(), lr=args.lr, weight_decay=1e-4)
         cnn_es = EarlyStopping(patience=args.patience)
         cnn_best = None
