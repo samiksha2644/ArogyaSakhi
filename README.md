@@ -115,20 +115,26 @@ low-resource clinics without ultrasound).
 
 ---
 
-## 📊 Baseline Comparison
+## 📊 Baseline Comparison & Results
 
-All models are evaluated on the **same stratified 5-fold splits**:
+All models are evaluated on the **same zero-leakage stratified 5-fold splits** (`541` tabular records, `1,922` deduplicated ultrasound scans):
 
-| Model | Type |
-|-------|------|
-| XGBoost | Tabular-only |
-| Random Forest | Tabular-only |
-| Logistic Regression | Tabular-only |
-| EfficientNet-B0 | Image-only |
-| **Multimodal Fusion (Full)** | Image + Clinical |
-| **Multimodal Fusion (No Image)** | Clinical only (masked image) |
+### 5-Fold Cross-Validation Results (`outputs/results_summary.csv`)
 
-Results are saved to `outputs/results_summary.csv`.
+| Model | Modality | Accuracy | Precision | Recall | Specificity | F1 | ROC-AUC | Brier Score |
+|-------|----------|----------|-----------|--------|-------------|----|---------|-------------|
+| **Multimodal (Full)** | Image + Clinical | 0.7338 | 0.5514 | **1.0000** | 0.6044 | 0.7108 | **0.9758** | 0.2100 |
+| **Multimodal (No Image)** | Clinical only (masked image) | 0.5601 | 0.4116 | 0.8023 | 0.4423 | 0.5441 | 0.6267 | 0.2563 |
+| **CNN-Only (Image)** | Image-only (EfficientNet-B0) | 0.7560 | 0.6552 | 0.5367 | 0.8626 | 0.5901 | 0.8262 | 0.2336 |
+| **XGBoost (Tabular)** | Tabular-only | **0.9057** | 0.8706 | 0.8362 | 0.9396 | **0.8530** | 0.9536 | **0.0759** |
+| **Random Forest (Tabular)** | Tabular-only | 0.8928 | **0.8889** | 0.7684 | **0.9533** | 0.8242 | 0.9548 | 0.0876 |
+| **Logistic Regression (Tabular)** | Tabular-only | 0.8928 | 0.8480 | 0.8192 | 0.9286 | 0.8333 | 0.9439 | 0.0784 |
+
+### ROC Curve Comparison
+
+![ROC Curve Comparison](outputs/plots/roc_comparison.png)
+
+Results are saved to `outputs/results_summary.csv` and 300 DPI plots to `outputs/plots/`.
 
 ---
 
